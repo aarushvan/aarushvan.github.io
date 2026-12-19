@@ -55,16 +55,19 @@ async function main() {
  if (tok.refresh_token && tok.refresh_token !== refresh) await writeFile(TOKEN_FILE, seal(tok.refresh_token))
 
  const get = async path => {
-  const r = await fetch('https://api.spotify.com/v1/' + path, {headers: {authorization: 'Bearer ' + tok.access_token}})
-  if (!r.ok) throw new Error(path.split('?')[0] + ': HTTP ' + r.status)
-  return r.json()
+  for (let tries = 1; ; tries++) {
+   const r = await fetch('https://api.spotify.com/v1/' + path, {headers: {authorization: 'Bearer ' + tok.access_token}})
+   if (r.ok) return r.json()
+   if (tries >= 4 || !(r.status === 429 || r.status >= 500)) throw new Error(path.split('?')[0] + ': HTTP ' + r.status)
+   await new Promise(ok => setTimeout(ok, Math.min(30, Number(r.headers.get('retry-after')) || 5 * tries) * 1000))
+  }
  }
  const [recent, short, medium, long] = await Promise.all([
   get('me/player/recently-played?limit=10'),
   get('me/top/tracks?time_range=short_term&limit=20'),
   get('me/top/tracks?time_range=medium_term&limit=20'),
   get('me/top/tracks?time_range=long_term&limit=20'),
- ])
+ ].map(p => p))
  const last = recent.items.find(i => !hidden({title: i.track.name}))
  const list = d => d.items.map(track).filter(t => !hidden(t))
  const data = {

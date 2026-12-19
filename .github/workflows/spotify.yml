@@ -21,6 +21,7 @@ jobs:
           SPOTIFY_TOKEN_KEY: ${{ secrets.SPOTIFY_TOKEN_KEY }}
         run: node scripts/spotify.mjs
       - name: Commit changes
+        if: always()
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
