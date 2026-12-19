@@ -133,6 +133,7 @@ async function main() {
  const all = [...data.topByRange.long, ...data.topByRange.medium, ...data.topByRange.short]
  const pins = PINNED.map(n => all.find(t => t.title.trim().toLowerCase() === n)).filter(Boolean)
  data.topByRange.long = [...pins, ...data.topByRange.long.filter(t => !pins.includes(t))]
+ data.topByRange.short = [...pins, ...data.topByRange.short.filter(t => !PINNED.includes(t.title.trim().toLowerCase()))]
  const next = JSON.stringify(data)
  if (Buffer.byteLength(next) > MAX_JSON_BYTES) throw new Error('music.json exceeds size limit')
  const prev = await readFile('music.json', 'utf8').catch(() => '')
