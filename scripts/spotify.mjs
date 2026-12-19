@@ -12,10 +12,14 @@ const FETCH_TIMEOUT_MS = 20_000
 const ART_URL = /^https:\/\/i\.scdn\.co\/image\/[a-f0-9]{20,64}$/
 const TRACK_URL = /^https:\/\/open\.spotify\.com\/track\/[A-Za-z0-9]{22}$/
 const ISO_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
+// Songs pinned to the front of the shelf whenever Spotify returns them.
+const PINNED = ['mewtwo', 'toosie slide']
 // sha256 of lowercased titles that must never appear on the page.
 const HIDDEN = new Set([
  '9256d4b06eb947692e56442c42e6b46789723f5a4714a70b19eb707d8ce12802',
  'c7dfe7870710457dd3d8795ba02a487b92b5e3066ce21652c673c2c8b5cf5f01',
+ '88d54943a8c863c8530f12ee1cd226b97fbeb19e3040064645d6ad9ab178d3ca',
+ '676adeaa97a7448109acb2b0f4d3e607307fbd581ca6e3d34b34e8f98d368dfe',
 ])
 
 const key = Buffer.from(process.env.SPOTIFY_TOKEN_KEY || '', 'base64')
@@ -126,6 +130,9 @@ async function main() {
   lastPlayed: last,
   topByRange: {short: list(short), medium: list(medium), long: list(long)},
  }
+ const all = [...data.topByRange.long, ...data.topByRange.medium, ...data.topByRange.short]
+ const pins = PINNED.map(n => all.find(t => t.title.trim().toLowerCase() === n)).filter(Boolean)
+ data.topByRange.long = [...pins, ...data.topByRange.long.filter(t => !pins.includes(t))]
  const next = JSON.stringify(data)
  if (Buffer.byteLength(next) > MAX_JSON_BYTES) throw new Error('music.json exceeds size limit')
  const prev = await readFile('music.json', 'utf8').catch(() => '')
