@@ -2,11 +2,16 @@
 // The Spotify refresh token lives in spotify-token.enc, encrypted with AES-256-GCM.
 // Only the key is a repo secret (SPOTIFY_TOKEN_KEY), so the public file is unreadable.
 // Spotify rotates the token on refresh, so the new one is re-encrypted and committed.
-import {readFile, writeFile} from 'node:fs/promises'
+import {readFile, writeFile, rename} from 'node:fs/promises'
 import {createCipheriv, createDecipheriv, createHash, randomBytes} from 'node:crypto'
 
 const CLIENT_ID = 'd6c908f4fb74478fbdbe7c8a57d6659f'
 const TOKEN_FILE = 'spotify-token.enc'
+const MAX_JSON_BYTES = 100_000
+const FETCH_TIMEOUT_MS = 20_000
+const ART_URL = /^https:\/\/i\.scdn\.co\/image\/[a-f0-9]{20,64}$/
+const TRACK_URL = /^https:\/\/open\.spotify\.com\/track\/[A-Za-z0-9]{22}$/
+const ISO_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
 // sha256 of lowercased titles that must never appear on the page.
 const HIDDEN = new Set([
  '9256d4b06eb947692e56442c42e6b46789723f5a4714a70b19eb707d8ce12802',
@@ -17,30 +22,57 @@ const key = Buffer.from(process.env.SPOTIFY_TOKEN_KEY || '', 'base64')
 if (key.length !== 32) throw new Error('SPOTIFY_TOKEN_KEY missing or wrong length')
 
 export function seal(text) {
+ if (typeof text !== 'string' || text.length === 0 || text.length > 4096) {
+  throw new Error('Refusing to seal invalid token')
+ }
  const iv = randomBytes(12), c = createCipheriv('aes-256-gcm', key, iv)
  const body = Buffer.concat([c.update(text, 'utf8'), c.final()])
  return Buffer.concat([iv, c.getAuthTag(), body]).toString('base64') + '\n'
 }
 function open(blob) {
- const raw = Buffer.from(blob.trim(), 'base64')
+ const raw = Buffer.from(String(blob).trim(), 'base64')
+ if (raw.length < 28) throw new Error('Encrypted token file is malformed')
  const d = createDecipheriv('aes-256-gcm', key, raw.subarray(0, 12))
  d.setAuthTag(raw.subarray(12, 28))
- return Buffer.concat([d.update(raw.subarray(28)), d.final()]).toString('utf8')
+ const plain = Buffer.concat([d.update(raw.subarray(28)), d.final()]).toString('utf8')
+ if (!plain || plain.length > 4096) throw new Error('Decrypted token is invalid')
+ return plain
 }
 
-const hidden = t => HIDDEN.has(createHash('sha256').update((t.title || '').trim().toLowerCase()).digest('hex'))
+const cleanText = (v, max) => {
+ if (typeof v !== 'string') return null
+ const s = v.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max)
+ return s || null
+}
+const hidden = t => HIDDEN.has(createHash('sha256').update((t?.title || '').trim().toLowerCase()).digest('hex'))
 const art = imgs => {
- const pick = (imgs || []).filter(i => /^https:\/\/i\.scdn\.co\/image\/[a-f0-9]+$/.test(i.url))
-  .sort((a, b) => Math.abs((a.width || 300) - 300) - Math.abs((b.width || 300) - 300))[0]
+ const pick = (Array.isArray(imgs) ? imgs : [])
+  .filter(i => i && typeof i.url === 'string' && ART_URL.test(i.url))
+  .sort((a, b) => Math.abs((Number(a.width) || 300) - 300) - Math.abs((Number(b.width) || 300) - 300))[0]
  return pick ? pick.url : null
 }
-const track = t => ({
- title: t.name,
- artist: t.artists.map(a => a.name).join(', '),
- album: t.album?.name,
- art: art(t.album?.images),
- url: /^https:\/\/open\.spotify\.com\/track\/\w+$/.test(t.external_urls?.spotify || '') ? t.external_urls.spotify : null,
-})
+const track = t => {
+ if (!t || typeof t !== 'object') return null
+ const title = cleanText(t.name, 300)
+ const artists = Array.isArray(t.artists)
+  ? t.artists.map(a => cleanText(a?.name, 200)).filter(Boolean)
+  : []
+ if (!title || artists.length === 0) return null
+ const url = typeof t.external_urls?.spotify === 'string' && TRACK_URL.test(t.external_urls.spotify)
+  ? t.external_urls.spotify : null
+ return {
+  title,
+  artist: artists.join(', ').slice(0, 300),
+  album: cleanText(t.album?.name, 300),
+  art: art(t.album?.images),
+  url,
+ }
+}
+const itemsOf = (d, max) => {
+ if (!d || typeof d !== 'object' || !Array.isArray(d.items)) throw new Error('Malformed Spotify response')
+ return d.items.slice(0, max)
+}
+const isoTimestamp = v => typeof v === 'string' && ISO_TS.test(v) && Number.isFinite(Date.parse(v)) ? v : null
 
 async function main() {
  const refresh = open(await readFile(TOKEN_FILE, 'utf8'))
@@ -48,16 +80,31 @@ async function main() {
   method: 'POST',
   headers: {'content-type': 'application/x-www-form-urlencoded'},
   body: new URLSearchParams({grant_type: 'refresh_token', refresh_token: refresh, client_id: CLIENT_ID}),
+  signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
  })
  if (!res.ok) throw new Error('Spotify token refresh failed: HTTP ' + res.status)
- const tok = await res.json()
- // Save a rotated token before anything else can fail.
- if (tok.refresh_token && tok.refresh_token !== refresh) await writeFile(TOKEN_FILE, seal(tok.refresh_token))
+ let tok
+ try { tok = await res.json() } catch { throw new Error('Spotify token refresh returned invalid JSON') }
+ if (!tok || typeof tok !== 'object' || typeof tok.access_token !== 'string' || !tok.access_token || tok.access_token.length > 4096) {
+  throw new Error('Spotify token refresh returned no access token')
+ }
+ // Save a rotated token before anything else can fail. Atomic replace so a crash cannot truncate it.
+ if (typeof tok.refresh_token === 'string' && tok.refresh_token && tok.refresh_token !== refresh) {
+  const tmp = TOKEN_FILE + '.tmp'
+  await writeFile(tmp, seal(tok.refresh_token), {mode: 0o600})
+  await rename(tmp, TOKEN_FILE)
+ }
 
  const get = async path => {
   for (let tries = 1; ; tries++) {
-   const r = await fetch('https://api.spotify.com/v1/' + path, {headers: {authorization: 'Bearer ' + tok.access_token}})
-   if (r.ok) return r.json()
+   const r = await fetch('https://api.spotify.com/v1/' + path, {
+    headers: {authorization: 'Bearer ' + tok.access_token},
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+   })
+   if (r.ok) {
+    try { return await r.json() } catch { throw new Error(path.split('?')[0] + ': invalid JSON') }
+   }
+   if (r.body) await r.body.cancel().catch(() => {})
    if (tries >= 4 || !(r.status === 429 || r.status >= 500)) throw new Error(path.split('?')[0] + ': HTTP ' + r.status)
    await new Promise(ok => setTimeout(ok, Math.min(30, Number(r.headers.get('retry-after')) || 5 * tries) * 1000))
   }
@@ -67,14 +114,20 @@ async function main() {
   get('me/top/tracks?time_range=short_term&limit=20'),
   get('me/top/tracks?time_range=medium_term&limit=20'),
   get('me/top/tracks?time_range=long_term&limit=20'),
- ].map(p => p))
- const last = recent.items.find(i => !hidden({title: i.track.name}))
- const list = d => d.items.map(track).filter(t => !hidden(t))
+ ])
+ let last = null
+ for (const i of itemsOf(recent, 10)) {
+  const tr = track(i?.track)
+  const playedAt = isoTimestamp(i?.played_at)
+  if (tr && playedAt && !hidden(tr)) { last = {...tr, playedAt}; break }
+ }
+ const list = d => itemsOf(d, 20).map(track).filter(t => t && !hidden(t))
  const data = {
-  lastPlayed: last ? {...track(last.track), playedAt: last.played_at} : null,
+  lastPlayed: last,
   topByRange: {short: list(short), medium: list(medium), long: list(long)},
  }
  const next = JSON.stringify(data)
+ if (Buffer.byteLength(next) > MAX_JSON_BYTES) throw new Error('music.json exceeds size limit')
  const prev = await readFile('music.json', 'utf8').catch(() => '')
  if (next !== prev) await writeFile('music.json', next)
  console.log('music.json', next === prev ? 'unchanged' : 'updated')
