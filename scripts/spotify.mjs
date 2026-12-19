@@ -12,6 +12,10 @@ const FETCH_TIMEOUT_MS = 20_000
 const ART_URL = /^https:\/\/i\.scdn\.co\/image\/[a-f0-9]{20,64}$/
 const TRACK_URL = /^https:\/\/open\.spotify\.com\/track\/[A-Za-z0-9]{22}$/
 const ISO_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
+// sha256 of lowercased artist names whose songs never appear on the page.
+const HIDDEN_ARTISTS = new Set([
+ 'b9382317d8258488b32fe0f6ff837766aacfe1261e8a7993bcad5988b6b4ee83',
+])
 // Songs pinned to the front of the shelf whenever Spotify returns them.
 const PINNED = ['mewtwo', 'toosie slide']
 // sha256 of lowercased titles that must never appear on the page.
@@ -48,7 +52,8 @@ const cleanText = (v, max) => {
  const s = v.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max)
  return s || null
 }
-const hidden = t => HIDDEN.has(createHash('sha256').update((t?.title || '').trim().toLowerCase()).digest('hex'))
+const sha = v => createHash('sha256').update(String(v || '').trim().toLowerCase()).digest('hex')
+const hidden = t => HIDDEN.has(sha(t?.title)) || String(t?.artist || '').split(',').some(a => HIDDEN_ARTISTS.has(sha(a)))
 const art = imgs => {
  const pick = (Array.isArray(imgs) ? imgs : [])
   .filter(i => i && typeof i.url === 'string' && ART_URL.test(i.url))
